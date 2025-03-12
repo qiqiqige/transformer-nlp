@@ -2,23 +2,28 @@ import torch
 import random
 import textwrap
 import torch.nn as nn
+from fontTools.unicodedata import block
 from numpy import dtype
 from torch.nn import functional as F
+from torch.nn.functional import dropout
+
 #参数
 batch_size = 8
-block_size = 32
+block_size = 125
 n_embd = 16
 wrap_width = 50
 learning_rate = 0.0003
 max_iters = 500
 eval_iters = 200
 eval_interval = int(max_iters/10)
+dropout_value = 0.2
+
 #随机种子
 torch.manual_seed(1337)
 file_name = "honglou.txt"
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
-#数据预处理——————————————————————————————-----------------------------------------
+#数据预处理------------------------------------------------------------------------
 with open(file_name,'r',encoding='utf-8') as f :
     text = f.read()
 #有序、不重复的列表
@@ -58,6 +63,24 @@ def estimate_loss(model):
         out[split] = losses.mean()
     model.train()
     return out
+#head类------------------------------------------------------------------------
+class Head(nn.Module):
+    def __init__(self,head_size):
+        super().__init__()
+        self.value = nn.Linear(n_embd,head_size,bias = False)
+        self.register_buffer("tril",torch.tril(torch.ones(block_size,block_size)))#不可训练的
+        self.dropout = nn.Dropout(dropout_value)
+    def forward(self,x):
+        B,T,C = x.shape
+        wei = torch.ones(T,T,device=x.device)#注意力方阵
+        wei = wei.masked_fill(self.tril == 0,float("-inf"))
+        wei = F.softmax(wei,dim=-1)
+        wei = self.dropout(wei)#随机去掉一些值，增强网络的稳定性
+
+        v = self.value(x)
+        out = wei @ v
+        return out
+
 #模型------------------------------------------------------------------------
 class LanguageModel(nn.Module):
     def __init__(self):
@@ -65,6 +88,7 @@ class LanguageModel(nn.Module):
         self.device = device
         self.token_embedding_table = nn.Embedding(vocab_size,n_embd)
         self.position_embedding_table = nn.Embedding(block_size,n_embd)
+        self.head = Head(n_embd)
         self.network1 = nn.Linear(n_embd,100)
         self.network2 = nn.Linear(100, vocab_size)
 
@@ -75,7 +99,8 @@ class LanguageModel(nn.Module):
         position_index = torch.arange(T,device=index.device)
         position_embd = self.position_embedding_table(position_index)
         x = token_embd + position_embd
-        logits = torch.relu(self.network1(x))
+        head_out = self.head(x)
+        logits = torch.relu(self.network1(head_out))
         logits = self.network2(logits)
 
         #损失函数
@@ -102,7 +127,7 @@ class LanguageModel(nn.Module):
         new_tokens = token_sequ[:,-max_new_tokens:]
         return new_tokens
 
-#主函数-------------------------------------------
+#主函数------------------------------------------------------------------------
 def main():
     print(f"训练内容：{file_name}")
     model = LanguageModel()
@@ -149,5 +174,5 @@ def main():
     print("真实")
     print(wrapped_real_next_tokens_str)
 
-#执行------------------------------------------------------------
+#执行------------------------------------------------------------------------
 main()
