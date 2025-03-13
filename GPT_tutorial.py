@@ -2,24 +2,22 @@ import torch
 import random
 import textwrap
 import torch.nn as nn
-from fontTools.unicodedata import block
-from numpy import dtype
 from torch.nn import functional as F
-from torch.nn.functional import dropout
 
-#参数
-batch_size = 8
-block_size = 125
-n_embd = 16
+#参数-----------------------------------------------------------------------------
+batch_size = 256
+block_size = 512
+n_embd = 512
 wrap_width = 50
-learning_rate = 0.0003
-max_iters = 500
+learning_rate = 0.0005
+max_iters = 10000
 eval_iters = 200
 eval_interval = int(max_iters/10)
 dropout_value = 0.2
-
-#随机种子
-torch.manual_seed(1337)
+num_heads = 8
+head_size = n_embd//num_heads
+n_layers = 16
+torch.manual_seed(1337)#随机种子
 file_name = "honglou.txt"
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -67,30 +65,66 @@ def estimate_loss(model):
 class Head(nn.Module):
     def __init__(self,head_size):
         super().__init__()
+        self.key = nn.Linear(n_embd, head_size, bias=False)
+        self.query = nn.Linear(n_embd, head_size, bias=False)
         self.value = nn.Linear(n_embd,head_size,bias = False)
         self.register_buffer("tril",torch.tril(torch.ones(block_size,block_size)))#不可训练的
         self.dropout = nn.Dropout(dropout_value)
     def forward(self,x):
         B,T,C = x.shape
-        wei = torch.ones(T,T,device=x.device)#注意力方阵
-        wei = wei.masked_fill(self.tril == 0,float("-inf"))
+        k = self.key(x)
+        q = self.query(x)
+        wei = q @ k.transpose(-2,-1) * k.shape[-1]**-0.5#注意力方阵
+        wei = wei.masked_fill(self.tril == 0,float("-inf"))#掩码矩阵
         wei = F.softmax(wei,dim=-1)
         wei = self.dropout(wei)#随机去掉一些值，增强网络的稳定性
 
         v = self.value(x)
         out = wei @ v
         return out
-
-#模型------------------------------------------------------------------------
+class MultiHeadAttention(nn.Module):
+    def __init__(self,num_heads,head_size):
+        super().__init__()
+        self.heads = nn.ModuleList([Head(head_size)for _ in range(num_heads)])
+        self.proj = nn.Linear(head_size*num_heads,n_embd)
+        self.dropout = nn.Dropout(dropout_value)
+    def forward(self,x):
+        out = torch.cat([h(x) for h in self.heads],dim=-1)
+        out = self.dropout(self.proj(out))
+        return out
+#前馈网络层
+class FeedForward(nn.Module):
+    def __init__(self,n_embd):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_embd, n_embd * 4),
+            nn.ReLU(),
+            nn.Linear(n_embd * 4, n_embd),
+            nn.Dropout(dropout_value),
+        )
+    def forward(self,x):
+        return self.net(x)
+class Block(nn.Module):
+    def __init__(self,n_embd,num_heads):
+        super().__init__()
+        self.self_attention = MultiHeadAttention(num_heads,head_size)#自注意网络
+        self.feedforward = FeedForward(n_embd)
+        self.layer_norm1 = nn.LayerNorm(n_embd)
+        self.layer_norm2 = nn.LayerNorm(n_embd)
+    def forward(self,x):
+        x = x + self.self_attention(self.layer_norm1(x))#残差多头注意力网络
+        x = x + self.feedforward(self.layer_norm2(x))#残差线性前馈层
+        return x
+#模型----------------------------------------------------------------------------
 class LanguageModel(nn.Module):
     def __init__(self):
         super().__init__()
         self.device = device
         self.token_embedding_table = nn.Embedding(vocab_size,n_embd)
         self.position_embedding_table = nn.Embedding(block_size,n_embd)
-        self.head = Head(n_embd)
-        self.network1 = nn.Linear(n_embd,100)
-        self.network2 = nn.Linear(100, vocab_size)
+        self.blocks = nn.Sequential(*[Block(n_embd,num_heads) for _ in range(n_layers)])
+        self.layer_norm_final = nn.LayerNorm(n_embd)
+        self.lm_head = nn.Linear(n_embd,vocab_size)
 
     def forward(self,index,targets = None):
         #B = batch_size , T = block_size 数据为token形式
@@ -99,9 +133,9 @@ class LanguageModel(nn.Module):
         position_index = torch.arange(T,device=index.device)
         position_embd = self.position_embedding_table(position_index)
         x = token_embd + position_embd
-        head_out = self.head(x)
-        logits = torch.relu(self.network1(head_out))
-        logits = self.network2(logits)
+        x = self.blocks(x)
+        x = self.layer_norm_final(x)
+        logits = self.lm_head(x)
 
         #损失函数
         if targets is None:
@@ -127,7 +161,7 @@ class LanguageModel(nn.Module):
         new_tokens = token_sequ[:,-max_new_tokens:]
         return new_tokens
 
-#主函数------------------------------------------------------------------------
+#主函数-------------------------------------------------------------------------
 def main():
     print(f"训练内容：{file_name}")
     model = LanguageModel()
@@ -139,7 +173,7 @@ def main():
     for i in range (max_iters):
         if i % eval_interval == 0 or i == max_iters - 1:
             losses = estimate_loss(model)
-            print(f"step{i}:train loss{losses['train']},valloss{losses['val']:.4f}")
+            print(f"step{i}:train loss{losses['train']},val loss{losses['val']:.4f}")
         #取样
         xb,yb = get_batch("train")
         logits,loss = model(xb,yb)#前馈
@@ -156,13 +190,12 @@ def main():
     context[0,:] = val_data[start_index:start_index+block_size]
     context_str = decode(context[0].tolist())
     wrapped_context_str = textwrap.fill(context_str,width=wrap_width)
-
-
+    #真实下文
     real_next_tokens = torch.zeros((1,max_new_tokens),dtype=torch.long,device=device)
     real_next_tokens[0,:] = val_data[start_index+block_size:start_index+block_size+max_new_tokens]
     real_next_tokens_str = decode(real_next_tokens[0].tolist())
     wrapped_real_next_tokens_str = textwrap.fill(real_next_tokens_str,width=wrap_width)
-
+    #预测内容
     generated_tokens = model.generate(context,max_new_tokens)
     generate_str = decode(generated_tokens[0].tolist())
     wrapped_generate_str = textwrap.fill(generate_str,width=wrap_width)
@@ -174,5 +207,5 @@ def main():
     print("真实")
     print(wrapped_real_next_tokens_str)
 
-#执行------------------------------------------------------------------------
+#执行----------------------------------------------------------------------------
 main()
